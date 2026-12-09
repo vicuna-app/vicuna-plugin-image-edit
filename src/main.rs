@@ -10,7 +10,7 @@ const SERVER_NAME: &str = "vicuna-mcp-image-edit";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash-image";
-const DEFAULT_OPENAI_MODEL: &str = "gpt-image-2.6-flare";
+const DEFAULT_OPENAI_MODEL: &str = "gpt-image-2.6-sunburst";
 const DEFAULT_GEMINI_BASE: &str = "https://generativelanguage.googleapis.com";
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com";
 
@@ -86,7 +86,7 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "edit_image",
-            "description": "Edit or restyle an existing image on disk (for example, converting a photo into Studio Ghibli watercolor anime art) using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-flare). Saves the result to disk and returns both the saved path and an inline image.",
+            "description": "Edit or restyle an existing image on disk (for example, converting a photo into Studio Ghibli watercolor anime art) using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-sunburst). Saves the result to disk and returns both the saved path and an inline image.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -110,7 +110,7 @@ fn tools_schema() -> Value {
                     },
                     "model": {
                         "type": "string",
-                        "description": "Optional model override (defaults: 'gemini-2.5-flash-image' for Gemini, 'gpt-image-2.6-flare' for OpenAI)."
+                        "description": "Optional model override (defaults: 'gemini-2.5-flash-image' for Gemini, 'gpt-image-2.6-sunburst' for OpenAI)."
                     },
                     "size": {
                         "type": "string",
@@ -123,7 +123,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "generate_image",
-            "description": "Generate a new image from a text prompt using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-flare). Saves the result to disk and returns both the saved path and an inline image.",
+            "description": "Generate a new image from a text prompt using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-sunburst). Saves the result to disk and returns both the saved path and an inline image.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -143,7 +143,7 @@ fn tools_schema() -> Value {
                     },
                     "model": {
                         "type": "string",
-                        "description": "Optional model override (defaults: 'gemini-2.5-flash-image' for Gemini, 'gpt-image-2.6-flare' for OpenAI)."
+                        "description": "Optional model override (defaults: 'gemini-2.5-flash-image' for Gemini, 'gpt-image-2.6-sunburst' for OpenAI)."
                     },
                     "size": {
                         "type": "string",
@@ -1251,7 +1251,10 @@ mod tests {
             init["result"]["serverInfo"]["name"],
             "vicuna-mcp-image-edit"
         );
-        assert_eq!(init["result"]["serverInfo"]["version"], "0.2.0");
+        assert_eq!(
+            init["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
         assert!(init["result"]["capabilities"]["tools"].is_object());
 
         let notif = handle_line(
@@ -1541,7 +1544,7 @@ mod tests {
         let ct = reqs[0].headers.get("content-type").unwrap();
         assert!(ct.starts_with("multipart/form-data; boundary="));
         let multipart_str = String::from_utf8_lossy(&reqs[0].body);
-        assert!(multipart_str.contains("name=\"model\"\r\n\r\ngpt-image-2.6-flare"));
+        assert!(multipart_str.contains("name=\"model\"\r\n\r\ngpt-image-2.6-sunburst"));
         assert!(
             multipart_str.contains("name=\"prompt\"\r\n\r\nConvert this photo into Studio Ghibli")
         );
@@ -1557,7 +1560,7 @@ mod tests {
         assert_eq!(
             gen_body,
             json!({
-                "model": "gpt-image-2.6-flare",
+                "model": "gpt-image-2.6-sunburst",
                 "prompt": "A misty mountain valley in watercolor",
                 "size": "1024x1024"
             })
