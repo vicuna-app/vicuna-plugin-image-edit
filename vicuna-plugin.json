@@ -28,7 +28,7 @@
         {
           "key": "OPENAI_API_KEY",
           "label": "OpenAI API Key",
-          "description": "Uses gpt-image-1-mini via OpenAI Images API",
+          "description": "Uses gpt-image-2.6-flare via OpenAI Images API",
           "helpUrl": "https://platform.openai.com/api-keys",
           "placeholder": "sk-…",
           "required": false
