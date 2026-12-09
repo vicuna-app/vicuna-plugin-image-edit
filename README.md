@@ -1,6 +1,6 @@
 # Image Studio (Gemini & OpenAI) — Vicuna MCP Plugin
 
-Edit photos into new styles (like Studio Ghibli watercolor art) and generate images directly from Vicuna using **Google Gemini** (`gemini-2.5-flash-image`) or **OpenAI** (`gpt-image-1-mini`).
+Edit photos into new styles (like Studio Ghibli watercolor art) and generate images directly from Vicuna using **Google Gemini** (`gemini-2.5-flash-image`) or **OpenAI** (`gpt-image-2.6-sunburst`).
 
 Ships as a standalone zero-dependency Rust binary (`vicuna-mcp-image-edit`) for Linux, macOS, and Windows — no Node.js, npm, or runtime setup required.
 
@@ -10,9 +10,11 @@ Ships as a standalone zero-dependency Rust binary (`vicuna-mcp-image-edit`) for 
 2. Paste `vicuna-app/vicuna-plugin-image-edit` and click **Install**.
 3. Open **Image Studio -> Keys** and add at least one API key:
    - **Gemini API Key** (`GEMINI_API_KEY`) — free tier available via [Google AI Studio](https://aistudio.google.com/apikey) (`gemini-2.5-flash-image`).
-   - **OpenAI API Key** (`OPENAI_API_KEY`) — uses `gpt-image-1-mini` via [OpenAI Platform](https://platform.openai.com/api-keys).
+   - **OpenAI API Key** (`OPENAI_API_KEY`) — uses `gpt-image-2.6-sunburst` via [OpenAI Platform](https://platform.openai.com/api-keys).
 
 When both keys are configured, `provider: "auto"` prefers Gemini and falls back to OpenAI when only an OpenAI key is set.
+
+OpenAI defaults to `gpt-image-2.6-sunburst`, the current detailed-editing tier (same per-token price as `gpt-image-2.6-flare`). Pass `model: "gpt-image-2.6-flare"` for faster iteration at the same price.
 
 ## Tools
 
@@ -24,7 +26,7 @@ Parameters:
 - `prompt` (required): editing instructions.
 - `provider` (optional): `"auto"` (default), `"gemini"`, or `"openai"`.
 - `output_path` (optional): destination file path (defaults to `~/vicuna/cache/image-edit/`).
-- `model` (optional): override the default model (`gemini-2.5-flash-image` or `gpt-image-1-mini`).
+- `model` (optional): override the default model (`gemini-2.5-flash-image` or `gpt-image-2.6-sunburst`).
 - `size` (optional): OpenAI size (e.g. `"1024x1024"`, `"1536x1024"`, `"1024x1536"`, `"auto"`).
 
 ### `generate_image`

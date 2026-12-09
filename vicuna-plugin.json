@@ -1,7 +1,7 @@
 {
   "id": "image-edit",
   "name": "Image Studio (Gemini & OpenAI)",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Edit photos into new styles (such as Studio Ghibli watercolor art) and generate images using Google Gemini or OpenAI.",
   "icon": "image-edit.svg",
   "mcpServers": [
@@ -28,7 +28,7 @@
         {
           "key": "OPENAI_API_KEY",
           "label": "OpenAI API Key",
-          "description": "Uses gpt-image-1-mini via OpenAI Images API",
+          "description": "Uses gpt-image-2.6-sunburst via OpenAI Images API",
           "helpUrl": "https://platform.openai.com/api-keys",
           "placeholder": "sk-…",
           "required": false
