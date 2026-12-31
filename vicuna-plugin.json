@@ -1,7 +1,7 @@
 {
   "id": "image-edit",
   "name": "Image Studio (Gemini & OpenAI)",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Edit photos into new styles (such as Studio Ghibli watercolor art) and generate images using Google Gemini or OpenAI.",
   "icon": "image-edit.svg",
   "mcpServers": [

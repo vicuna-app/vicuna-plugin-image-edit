@@ -39,7 +39,15 @@ Parameters:
 - `model` (optional): override the default model.
 - `size` (optional): OpenAI size (e.g. `"1024x1024"`, `"1536x1024"`, `"1024x1536"`, `"auto"`).
 
-Both tools save the resulting image to disk and return:
+### `get_image_result`
+Collect an image that is still being made.
+
+Parameters:
+- `job_id` (required): the id returned by `edit_image` or `generate_image`.
+
+Agents cut long tool calls off (Antigravity after 3 minutes, Codex after 60 seconds by default), and detailed OpenAI images can take longer. So a call waits up to 50 seconds; after that the image keeps being made in the background and the call returns a job id for `get_image_result`. Repeating the same call while it runs joins the running job instead of starting (and paying for) a second image.
+
+`edit_image` and `generate_image` save the resulting image to disk and return:
 - a text block with the saved file path and a reminder to call `vicuna-mcp` `show_image` so the image appears in chat, Telegram, Slack, or Discord, and
 - an inline MCP `image` content block.
 

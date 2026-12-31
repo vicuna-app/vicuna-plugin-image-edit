@@ -3,8 +3,10 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
 
 const SERVER_NAME: &str = "vicuna-mcp-image-edit";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -16,6 +18,16 @@ const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com";
 
 const MISSING_KEY_MESSAGE: &str =
     "No image API key is configured. Add a Gemini API key (free tier available at https://aistudio.google.com/apikey) or an OpenAI API key in Vicuna Settings -> Plugins -> Image Studio -> Keys.";
+
+/// How long one tool call may wait for an image. MCP clients cut calls off
+/// (Codex after 60 s by default, Antigravity after a fixed 3 minutes) while a
+/// detailed OpenAI edit can take longer, so slower work continues as a job that
+/// `get_image_result` collects.
+const CALL_WAIT: Duration = Duration::from_secs(50);
+/// Upper bound for one provider request, so a stalled one ends with an error.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Finished jobs kept in memory (each holds its image) for a repeated collect.
+const KEEP_FINISHED: usize = 8;
 
 static FILENAME_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -82,11 +94,152 @@ struct ImageOutput {
     note: String,
 }
 
+type JobResult = Result<Arc<Value>, String>;
+
+#[derive(Clone)]
+struct Job {
+    id: String,
+    tool: String,
+    args: Value,
+    started: Instant,
+    /// A call already returned "still running" for this job, so an identical
+    /// call is a retry and joins it instead of paying for a second image.
+    parked: bool,
+    result: watch::Receiver<Option<JobResult>>,
+}
+
+/// Image jobs of this server process, oldest first.
+struct Jobs {
+    list: Mutex<Vec<Job>>,
+    next_id: AtomicU32,
+    wait: Duration,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self::with_wait(CALL_WAIT)
+    }
+}
+
+impl Jobs {
+    fn with_wait(wait: Duration) -> Self {
+        Self {
+            list: Mutex::new(Vec::new()),
+            next_id: AtomicU32::new(1),
+            wait,
+        }
+    }
+
+    async fn run(
+        &self,
+        tool: &str,
+        args: &Value,
+        client: &reqwest::Client,
+        cfg: &Config,
+    ) -> Result<Value, String> {
+        let job = {
+            let mut list = self.list.lock().unwrap();
+            let retry = list.iter().find(|j| {
+                j.parked && j.tool == tool && j.args == *args && j.result.borrow().is_none()
+            });
+            match retry {
+                Some(job) => job.clone(),
+                None => {
+                    let job = self.start(tool, args, client, cfg);
+                    let finished = list.iter().filter(|j| j.result.borrow().is_some()).count();
+                    if finished >= KEEP_FINISHED {
+                        if let Some(i) = list.iter().position(|j| j.result.borrow().is_some()) {
+                            list.remove(i);
+                        }
+                    }
+                    list.push(job.clone());
+                    job
+                }
+            }
+        };
+        self.wait_for(job).await
+    }
+
+    fn start(&self, tool: &str, args: &Value, client: &reqwest::Client, cfg: &Config) -> Job {
+        let (tx, result) = watch::channel(None);
+        let job = Job {
+            id: format!("img-{}", self.next_id.fetch_add(1, Ordering::Relaxed)),
+            tool: tool.to_string(),
+            args: args.clone(),
+            started: Instant::now(),
+            parked: false,
+            result,
+        };
+        let (edit, args, client, cfg) = (
+            tool == "edit_image",
+            args.clone(),
+            client.clone(),
+            cfg.clone(),
+        );
+        tokio::spawn(async move {
+            let outcome = if edit {
+                handle_edit_image(&args, &client, &cfg).await
+            } else {
+                handle_generate_image(&args, &client, &cfg).await
+            };
+            let _ = tx.send(Some(outcome.map(Arc::new)));
+        });
+        job
+    }
+
+    async fn collect(&self, args: &Value) -> Result<Value, String> {
+        let id = args
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing required argument: job_id")?;
+        let job = self
+            .list
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|j| j.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "Unknown job \"{id}\". The image server may have restarted; finished images are saved in the output folder (~/vicuna/cache/image-edit/ by default)."
+                )
+            })?;
+        self.wait_for(job).await
+    }
+
+    async fn wait_for(&self, mut job: Job) -> Result<Value, String> {
+        match tokio::time::timeout(self.wait, job.result.wait_for(Option::is_some)).await {
+            Ok(Ok(done)) => match done.as_ref() {
+                Some(Ok(value)) => return Ok(value.as_ref().clone()),
+                Some(Err(msg)) => return Err(msg.clone()),
+                None => {}
+            },
+            Ok(Err(_)) => return Err("The image job stopped unexpectedly.".to_string()),
+            Err(_) => {}
+        }
+        for listed in self.list.lock().unwrap().iter_mut() {
+            if listed.id == job.id {
+                listed.parked = true;
+            }
+        }
+        let (id, secs) = (&job.id, job.started.elapsed().as_secs());
+        Ok(json!({
+            "content": [{ "type": "text", "text": format!(
+                "The image is still being made ({secs}s so far). This is normal, not an error; detailed images can take several minutes.\n\
+                 Job: {id}\n\n\
+                 Next step: call get_image_result with job_id \"{id}\" now, and repeat until it returns the image. Do not start the same image again and do not end your turn before then."
+            ) }]
+        }))
+    }
+}
+
 fn tools_schema() -> Value {
     json!([
         {
             "name": "edit_image",
-            "description": "Edit or restyle an existing image on disk (for example, converting a photo into Studio Ghibli watercolor anime art) using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-sunburst). Saves the result to disk and returns both the saved path and an inline image.",
+            "description": "Edit or restyle an existing image on disk (for example, converting a photo into Studio Ghibli watercolor anime art) using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-sunburst). Saves the result to disk and returns both the saved path and an inline image. Slow images return a job id instead: call get_image_result with it until the image is ready.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -123,7 +276,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "generate_image",
-            "description": "Generate a new image from a text prompt using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-sunburst). Saves the result to disk and returns both the saved path and an inline image.",
+            "description": "Generate a new image from a text prompt using Google Gemini (gemini-2.5-flash-image) or OpenAI (gpt-image-2.6-sunburst). Saves the result to disk and returns both the saved path and an inline image. Slow images return a job id instead: call get_image_result with it until the image is ready.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -151,6 +304,21 @@ fn tools_schema() -> Value {
                     }
                 },
                 "required": ["prompt"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_image_result",
+            "description": "Collect an image that edit_image or generate_image is still making. Waits up to 50 seconds, then returns the finished image, or says it is still running: call it again until the image is ready.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job id returned by edit_image or generate_image (e.g. 'img-1')."
+                    }
+                },
+                "required": ["job_id"],
                 "additionalProperties": false
             }
         }
@@ -922,7 +1090,12 @@ async fn handle_generate_image(
     ))
 }
 
-async fn handle_request(req: Value, client: &reqwest::Client, cfg: &Config) -> Option<Value> {
+async fn handle_request(
+    req: Value,
+    client: &reqwest::Client,
+    cfg: &Config,
+    jobs: &Jobs,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
 
@@ -980,8 +1153,8 @@ async fn handle_request(req: Value, client: &reqwest::Client, cfg: &Config) -> O
                 .unwrap_or(&empty_args);
 
             let outcome = match name {
-                "edit_image" => handle_edit_image(args, client, cfg).await,
-                "generate_image" => handle_generate_image(args, client, cfg).await,
+                "edit_image" | "generate_image" => jobs.run(name, args, client, cfg).await,
+                "get_image_result" => jobs.collect(args).await,
                 _ => Err(format!("Unknown tool: {name}")),
             };
 
@@ -1010,7 +1183,12 @@ async fn handle_request(req: Value, client: &reqwest::Client, cfg: &Config) -> O
     }
 }
 
-async fn handle_line(line: &str, client: &reqwest::Client, cfg: &Config) -> Option<Value> {
+async fn handle_line(
+    line: &str,
+    client: &reqwest::Client,
+    cfg: &Config,
+    jobs: &Jobs,
+) -> Option<Value> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -1025,39 +1203,55 @@ async fn handle_line(line: &str, client: &reqwest::Client, cfg: &Config) -> Opti
             }));
         }
     };
-    handle_request(parsed, client, cfg).await
+    handle_request(parsed, client, cfg, jobs).await
 }
 
 #[tokio::main]
 async fn main() {
     let cfg = Config::from_env();
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(REQUEST_TIMEOUT)
         .build()
         .expect("failed to build HTTP client");
+    let jobs = Arc::new(Jobs::default());
 
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin).lines();
-
-    while let Ok(Some(line)) = reader.next_line().await {
-        if let Some(response) = handle_line(&line, &client, &cfg).await {
-            if let Ok(mut serialized) = serde_json::to_string(&response) {
-                serialized.push('\n');
-                if let Err(err) = stdout.write_all(serialized.as_bytes()).await {
-                    eprintln!("[{SERVER_NAME}] stdout write error: {err}");
-                    break;
-                }
-                let _ = stdout.flush().await;
+    // Requests run concurrently: one slow image must not hold up a ping or a
+    // second image until the client gives up on it.
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(response) = rx.recv().await {
+            let line = format!("{response}\n");
+            if let Err(err) = stdout.write_all(line.as_bytes()).await {
+                eprintln!("[{SERVER_NAME}] stdout write error: {err}");
+                break;
             }
+            let _ = stdout.flush().await;
         }
+    });
+
+    let mut reader = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = reader.next_line().await {
+        if tx.is_closed() {
+            break;
+        }
+        let (client, cfg, jobs, tx) = (client.clone(), cfg.clone(), jobs.clone(), tx.clone());
+        tokio::spawn(async move {
+            if let Some(response) = handle_line(&line, &client, &cfg, &jobs).await {
+                let _ = tx.send(response);
+            }
+        });
     }
+    // Answer what is still in flight, then exit.
+    drop(tx);
+    let _ = writer.await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -1140,6 +1334,12 @@ mod tests {
                         headers,
                         body,
                     });
+
+                    if String::from_utf8_lossy(&recorded.lock().await.last().unwrap().body)
+                        .contains("slow-model")
+                    {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
 
                     let (status, resp_body) = if method == "POST"
                         && path == "/v1beta/models/gemini-2.5-flash-image:generateContent"
@@ -1242,6 +1442,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1261,6 +1462,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await;
         assert!(notif.is_none());
@@ -1269,6 +1471,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }).to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1278,6 +1481,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }).to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1287,7 +1491,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["edit_image", "generate_image"]);
+        assert_eq!(
+            names,
+            vec!["edit_image", "generate_image", "get_image_result"]
+        );
     }
 
     #[tokio::test]
@@ -1320,6 +1527,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1341,6 +1549,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1386,6 +1595,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1421,6 +1631,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1494,6 +1705,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1522,6 +1734,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1596,6 +1809,7 @@ mod tests {
             .to_string(),
             &client,
             &cfg,
+            &Jobs::default(),
         )
         .await
         .unwrap();
@@ -1605,5 +1819,52 @@ mod tests {
         assert!(text.contains("401 Unauthorized"));
         assert!(!text.contains("test-secret-key"));
         assert!(text.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn slow_images_become_jobs_and_retries_do_not_pay_twice() {
+        let (base_url, recorded) = start_mock_server().await;
+        let client = reqwest::Client::new();
+        let cfg = Config {
+            gemini_api_key: None,
+            openai_api_key: Some("test-openai-key".to_string()),
+            gemini_api_base: DEFAULT_GEMINI_BASE.to_string(),
+            openai_api_base: base_url,
+        };
+        let dir = temp_test_dir("slow");
+        let out = dir.join("slow.png");
+        let args = json!({
+            "prompt": "A detailed city",
+            "model": "slow-model",
+            "output_path": out.to_str().unwrap()
+        });
+        let jobs = Jobs::with_wait(Duration::from_millis(100));
+
+        for _ in 0..2 {
+            let waiting = jobs
+                .run("generate_image", &args, &client, &cfg)
+                .await
+                .unwrap();
+            let text = waiting["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("job_id \"img-1\""), "{text}");
+            assert!(!out.exists());
+        }
+
+        let mut result = Value::Null;
+        for _ in 0..50 {
+            result = jobs.collect(&json!({ "job_id": "img-1" })).await.unwrap();
+            if result["content"].as_array().unwrap().len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(result["content"][1]["data"], OUTPUT_PNG_B64);
+        assert!(out.exists());
+        assert_eq!(recorded.lock().await.len(), 1);
+
+        // Asking again once it is done makes a new image.
+        let _ = jobs.run("generate_image", &args, &client, &cfg).await;
+        assert_eq!(jobs.list.lock().unwrap().len(), 2);
+        assert!(jobs.collect(&json!({ "job_id": "img-99" })).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
